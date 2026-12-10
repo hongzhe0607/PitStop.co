@@ -13,6 +13,7 @@ import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from functools import wraps
 from getpass import getpass
 from pathlib import Path
@@ -101,6 +102,19 @@ def load_settings():
 
 
 ADMIN_EMAILS, SHOP_EMAIL, SHOP_WHATSAPP, SHOP_FACEBOOK = load_settings()
+
+
+def load_notify_email():
+    """Where new-order emails go. Gmail blocks a Gmail account emailing itself,
+    so this is usually the owner's own address rather than the shop's."""
+    settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) if SETTINGS_FILE.exists() else {}
+    value = os.environ.get("PITSTOP_NOTIFY_EMAIL", settings.get("notifyEmail", "")).strip()
+    if value and not EMAIL_PATTERN.fullmatch(value):
+        raise RuntimeError(f"{value!r} (notifyEmail in the shop settings) is not a valid email address.")
+    return value
+
+
+NOTIFY_EMAIL = load_notify_email()
 
 def load_secret_key():
     """Keep local sessions valid across restarts and between worker processes."""
@@ -228,6 +242,11 @@ def init_db():
                 PRIMARY KEY (user_id, product_id)
             );
             CREATE INDEX IF NOT EXISTS product_alerts_by_product ON product_alerts (product_id);
+            -- Settings the admin can change on the admin page (shipping rates).
+            CREATE TABLE IF NOT EXISTS shop_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             -- Forgot-password links. Only a hash of each link's secret is kept.
             CREATE TABLE IF NOT EXISTS password_resets (
                 token_hash TEXT PRIMARY KEY,
@@ -244,6 +263,15 @@ def init_db():
         for column, definition in PRODUCT_EXTRA_COLUMNS.items():
             if column not in existing_columns:
                 db.execute(f"ALTER TABLE products ADD COLUMN {column} {definition}")
+        order_columns = {row["name"] for row in db.execute("PRAGMA table_info(orders)")}
+        for column, definition in (
+            ("shipping_region", "TEXT NOT NULL DEFAULT ''"),
+            ("shipping_fee", "REAL NOT NULL DEFAULT 0"),
+            ("courier", "TEXT NOT NULL DEFAULT ''"),
+            ("tracking_number", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in order_columns:
+                db.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
         if "spin_frames" in existing_columns:
             # The 360° photo spin was removed.
             db.execute("ALTER TABLE products DROP COLUMN spin_frames")
@@ -531,6 +559,11 @@ def mail_password():
 
 
 def deliver_email(message):
+    # Gmail rejects mail without these standard headers, so make sure they're always there.
+    if "Date" not in message:
+        message["Date"] = formatdate(localtime=True)
+    if "Message-ID" not in message:
+        message["Message-ID"] = make_msgid(domain=SHOP_EMAIL.rpartition("@")[2] or None)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
         smtp.login(SHOP_EMAIL, mail_password())
         smtp.send_message(message)
@@ -546,7 +579,7 @@ def email_ready():
 
 def send_shop_email(subject, body, reply_to=""):
     """Email the shop in the background. Does nothing until a mail password is set."""
-    return send_email(SHOP_EMAIL, subject, body, reply_to)
+    return send_email(NOTIFY_EMAIL or SHOP_EMAIL, subject, body, reply_to)
 
 
 def send_email(to, subject, body, reply_to=""):
@@ -574,16 +607,72 @@ def send_email(to, subject, body, reply_to=""):
     return True
 
 
+SHIPPING_REGIONS = {
+    "west": "West Malaysia (Peninsular)",
+    "east": "East Malaysia (Sabah, Sarawak, Labuan)",
+}
+SHIPPING_DEFAULTS = {"west": 10.0, "east": 12.0, "freeFrom": 250.0}
+# Couriers and their official tracking pages. Customers copy the number and paste it there.
+COURIERS = {
+    "jnt": ("J&T Express", "https://www.jtexpress.my/track.php"),
+    "poslaju": ("Pos Laju", "https://www.pos.com.my/"),
+    "ninjavan": ("Ninja Van", "https://www.ninjavan.co/en-my/tracking"),
+    "dhl": ("DHL eCommerce", "https://www.dhl.com/my-en/home/tracking.html"),
+    "other": ("Courier", ""),
+}
+TRACKING_PATTERN = re.compile(r"[A-Za-z0-9-]{4,40}")
+
+
+def read_tracking(data):
+    """(courier, tracking_number, error). Both empty is allowed: tracking is optional."""
+    courier = data.get("courier", "") or ""
+    number = data.get("trackingNumber", "") or ""
+    if not isinstance(courier, str) or not isinstance(number, str):
+        return "", "", "Choose a courier and enter the tracking number."
+    number = re.sub(r"\s+", "", number).upper()
+    if not courier and not number:
+        return "", "", None
+    if courier not in COURIERS:
+        return "", "", "Choose the courier for this tracking number."
+    if not TRACKING_PATTERN.fullmatch(number):
+        return "", "", "Enter the tracking number: 4 to 40 letters, numbers, or dashes."
+    return courier, number, None
+
+
+def shipping_rates(db):
+    """West and East rates, and the order total from which shipping is free (None: never free)."""
+    stored = {row["key"]: row["value"] for row in db.execute("SELECT key, value FROM shop_settings WHERE key LIKE 'shipping.%'")}
+    rates = {}
+    for key, default in SHIPPING_DEFAULTS.items():
+        value = stored.get(f"shipping.{key}")
+        if value is None:
+            rates[key] = default
+        elif value == "":
+            rates[key] = None
+        else:
+            rates[key] = float(value)
+    return rates
+
+
+def shipping_fee(rates, region, subtotal):
+    if rates["freeFrom"] is not None and subtotal >= rates["freeFrom"]:
+        return 0.0
+    return float(rates[region])
+
+
 def order_email_body(order, email, heading):
     lines = [heading, ""]
     lines += [f"  {item['name']} x {item['quantity']}  RM{item['price'] * item['quantity']:.2f}" for item in order["items"]]
     lines += [
-        f"  Total: RM{order['subtotal']:.2f}",
+        f"  Items: RM{order['subtotal']:.2f}",
+        f"  Shipping: {'Free' if not order['shippingFee'] else 'RM%.2f' % order['shippingFee']}",
+        f"  Total: RM{order['total']:.2f}",
         "",
         f"Customer: {order['name']}",
         f"Email: {email or '-'}",
         f"Phone: {order['phone']}",
         f"Ship to: {order['address']}",
+        f"Region: {SHIPPING_REGIONS.get(order['region'], '-')}",
     ]
     if order["note"]:
         lines.append(f"Note: {order['note']}")
@@ -683,7 +772,7 @@ def social_links(page_html):
 def html_page(page):
     allowed = {
         "index", "diecast", "product", "about", "contact", "login", "register", "profile", "admin",
-        "forgot-password", "reset-password",
+        "forgot-password", "reset-password", "shipping", "privacy",
     }
     if page not in allowed:
         abort(404)
@@ -923,6 +1012,7 @@ def list_products():
     return jsonify(
         products=products, brands=brands, categories=categories,
         shopEmail=SHOP_EMAIL, whatsapp=SHOP_WHATSAPP, facebook=SHOP_FACEBOOK,
+        shipping=shipping_rates(db),
     )
 
 
@@ -1106,6 +1196,13 @@ def order_payloads(db, rows, include_customer=False):
             "address": order["address"],
             "note": order["note"],
             "subtotal": order["subtotal"],
+            "region": order["shipping_region"],
+            "shippingFee": order["shipping_fee"],
+            "total": round(order["subtotal"] + order["shipping_fee"], 2),
+            "courier": order["courier"],
+            "courierName": COURIERS.get(order["courier"], ("", ""))[0],
+            "trackingNumber": order["tracking_number"],
+            "trackingUrl": COURIERS.get(order["courier"], ("", ""))[1],
             "createdAt": order["created_at"],
             "updatedAt": order["updated_at"],
             "items": items_by_order[order["id"]],
@@ -1145,6 +1242,9 @@ def place_order():
         details[field] = value.strip()
     if not re.fullmatch(r"[0-9+()\-\s]{6,30}", details["phone"]):
         return jsonify(error="Enter a valid phone number."), 400
+    region = data.get("region", "")
+    if region not in SHIPPING_REGIONS:
+        return jsonify(error="Choose where to ship: West or East Malaysia."), 400
 
     db = get_db()
     user_id = session["user_id"]
@@ -1174,13 +1274,16 @@ def place_order():
                 ), 409
         now = datetime.now(timezone.utc).isoformat()
         subtotal = round(sum(item["price"] * item["quantity"] for item in items), 2)
+        # The server works out shipping itself; the browser only says which region.
+        fee = shipping_fee(shipping_rates(db), region, subtotal)
         cursor = db.execute(
             """
-            INSERT INTO orders (user_id, customer_name, phone, address, note, subtotal, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO orders (user_id, customer_name, phone, address, note, subtotal,
+                shipping_region, shipping_fee, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (user_id, details["name"], details["phone"], details["address"], details["note"],
-             subtotal, now, now),
+             subtotal, region, fee, now, now),
         )
         order_id = cursor.lastrowid
         for item in items:
@@ -1209,7 +1312,7 @@ def place_order():
     order = order_payloads(db, db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchall())[0]
     email = current_user()["email"]
     send_shop_email(
-        f"New order #{order_id}: RM{order['subtotal']:.2f} from {order['name']}",
+        f"New order #{order_id}: RM{order['total']:.2f} from {order['name']}",
         order_email_body(order, email, f"A new order #{order_id} was placed on the website."),
         reply_to=email,
     )
@@ -1344,7 +1447,9 @@ def admin_dashboard():
 @require_admin
 def admin_latest_order():
     db = get_db()
-    latest = db.execute("SELECT id, customer_name, subtotal FROM orders ORDER BY id DESC LIMIT 1").fetchone()
+    latest = db.execute(
+        "SELECT id, customer_name, subtotal + shipping_fee AS total FROM orders ORDER BY id DESC LIMIT 1"
+    ).fetchone()
     pending = db.execute("SELECT COUNT(*) FROM orders WHERE status = 'pending'").fetchone()[0]
     # The order changed most recently: a customer cancelling shows up here.
     changed = db.execute(
@@ -1364,7 +1469,7 @@ def admin_latest_order():
     return jsonify(
         latestId=latest["id"] if latest else 0,
         latestName=latest["customer_name"] if latest else "",
-        latestTotal=latest["subtotal"] if latest else 0,
+        latestTotal=round(latest["total"], 2) if latest else 0,
         pending=pending,
         version=version,
         lastChange={
@@ -1405,6 +1510,14 @@ def admin_update_order(order_id):
             return jsonify(error=f"A {order['status']} order cannot be marked {status}."), 409
         if status == "cancelled":
             return_to_stock(db, order_id)
+        if status == "shipped":
+            courier, number, error = read_tracking(data)
+            if error:
+                db.rollback()
+                return jsonify(error=error), 400
+            db.execute(
+                "UPDATE orders SET courier = ?, tracking_number = ? WHERE id = ?", (courier, number, order_id)
+            )
         db.execute(
             "UPDATE orders SET status = ?, updated_at = ? WHERE id = ?",
             (status, datetime.now(timezone.utc).isoformat(), order_id),
@@ -1418,6 +1531,62 @@ def admin_update_order(order_id):
         (order_id,),
     ).fetchall()
     return jsonify(order=order_payloads(db, rows, include_customer=True)[0])
+
+
+@app.patch("/api/admin/orders/<int:order_id>/tracking")
+@require_admin
+def admin_update_tracking(order_id):
+    """Add or fix the tracking number after an order was marked shipped."""
+    db = get_db()
+    order = db.execute("SELECT status FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if order is None:
+        return jsonify(error="That order was not found."), 404
+    if order["status"] not in {"shipped", "completed"}:
+        return jsonify(error="Add tracking when you mark the order shipped."), 409
+    courier, number, error = read_tracking(request.get_json(silent=True) or {})
+    if error:
+        return jsonify(error=error), 400
+    db.execute(
+        "UPDATE orders SET courier = ?, tracking_number = ?, updated_at = ? WHERE id = ?",
+        (courier, number, datetime.now(timezone.utc).isoformat(), order_id),
+    )
+    db.commit()
+    rows = db.execute(
+        "SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?", (order_id,)
+    ).fetchall()
+    return jsonify(order=order_payloads(db, rows, include_customer=True)[0])
+
+
+@app.get("/api/admin/shipping")
+@require_admin
+def admin_get_shipping():
+    return jsonify(shipping=shipping_rates(get_db()))
+
+
+@app.put("/api/admin/shipping")
+@require_admin
+def admin_set_shipping():
+    data = request.get_json(silent=True) or {}
+    values = {}
+    for key, label in (("west", "West Malaysia"), ("east", "East Malaysia")):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1000:
+            return jsonify(error=f"Enter the {label} rate in RM, from 0 to 1000."), 400
+        values[key] = str(round(float(value), 2))
+    free_from = data.get("freeFrom")
+    if free_from is None or free_from == "":
+        values["freeFrom"] = ""
+    elif isinstance(free_from, bool) or not isinstance(free_from, (int, float)) or not 1 <= free_from <= 100000:
+        return jsonify(error="Free shipping from must be an amount in RM, or empty for never."), 400
+    else:
+        values["freeFrom"] = str(round(float(free_from), 2))
+    db = get_db()
+    db.executemany(
+        "INSERT INTO shop_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [(f"shipping.{key}", value) for key, value in values.items()],
+    )
+    db.commit()
+    return jsonify(shipping=shipping_rates(db))
 
 
 @app.get("/api/admin/products")
@@ -1686,13 +1855,16 @@ def set_mail_password():
     send_test_email()
 
 
-def send_test_email():
+def send_test_email(to=""):
     if not SHOP_EMAIL or not mail_password():
         raise SystemExit("No mail password yet. Run: python app.py set-mail-password")
+    to = (to or NOTIFY_EMAIL or SHOP_EMAIL).strip()
+    if not EMAIL_PATTERN.fullmatch(to):
+        raise SystemExit(f"{to!r} is not a valid email address.")
     message = EmailMessage()
     message["Subject"] = "PitStop.co order emails are working"
-    message["From"] = f"PitStop.co website <{SHOP_EMAIL}>"
-    message["To"] = SHOP_EMAIL
+    message["From"] = f"PitStop.co <{SHOP_EMAIL}>"
+    message["To"] = to
     message.set_content("You'll get an email like this whenever a customer places or cancels an order.")
     try:
         deliver_email(message)
@@ -1703,7 +1875,10 @@ def send_test_email():
         )
     except (OSError, smtplib.SMTPException) as error:
         raise SystemExit(f"Could not send the test email: {error}")
-    print(f"Test email sent to {SHOP_EMAIL}. Check the inbox.")
+    print(f"Test email sent from {SHOP_EMAIL} to {to}. Check that inbox (and the spam folder).")
+    if to == SHOP_EMAIL:
+        print("Note: Gmail may block an account emailing itself. If no email arrives, set notifyEmail")
+        print("in data/settings.json to your own address and run: python app.py test-email")
 
 
 def main():
@@ -1716,6 +1891,7 @@ def main():
         "--lan", action="store_true",
         help="Also let phones and other devices on the same Wi-Fi open the shop (for testing).",
     )
+    parser.add_argument("--to", default="", help="test-email: send the test to this address instead.")
     arguments = parser.parse_args()
     init_db()
     if arguments.command == "create-admin":
@@ -1728,7 +1904,7 @@ def main():
         set_mail_password()
         return
     if arguments.command == "test-email":
-        send_test_email()
+        send_test_email(arguments.to)
         return
     port = int(os.environ.get("PORT", "5000"))
     if arguments.lan:

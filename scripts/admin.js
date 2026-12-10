@@ -104,7 +104,7 @@
         row.type = "button";
         row.dataset.flow = order.status;
         const text = element("span");
-        text.append(element("strong", "", `#${order.id} · ${order.name}`), element("small", "", `${formatDate(order.createdAt)} · ${formatPrice(order.subtotal)}`));
+        text.append(element("strong", "", `#${order.id} · ${order.name}`), element("small", "", `${formatDate(order.createdAt)} · ${formatPrice(order.total)}`));
         row.append(text, statusBadge(order.status));
         return row;
       }));
@@ -151,8 +151,46 @@
     document.querySelector("#order-count").textContent = `${orders.length} ${orders.length === 1 ? "order" : "orders"}`;
   }
 
+  // ---- Shipping rates ----
+  const shippingForm = document.querySelector("#shipping-form");
+  const shippingMessage = document.querySelector("#shipping-message");
+
+  function fillShipping(rates) {
+    shippingForm.elements.west.value = rates.west;
+    shippingForm.elements.east.value = rates.east;
+    shippingForm.elements.freeFrom.value = rates.freeFrom ?? "";
+  }
+
+  async function loadShipping() {
+    fillShipping((await window.PitstopApi.request("/api/admin/shipping")).shipping);
+  }
+
+  shippingForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    shippingMessage.textContent = "";
+    const button = shippingForm.querySelector("button[type=submit]");
+    button.disabled = true;
+    const free = shippingForm.elements.freeFrom.value.trim();
+    try {
+      const { shipping } = await window.PitstopApi.request("/api/admin/shipping", {
+        method: "PUT",
+        body: JSON.stringify({
+          west: Number(shippingForm.elements.west.value),
+          east: Number(shippingForm.elements.east.value),
+          freeFrom: free === "" ? null : Number(free),
+        }),
+      });
+      fillShipping(shipping);
+      shippingMessage.textContent = "Saved ✓ Customers see the new rates in their bag.";
+    } catch (error) {
+      shippingMessage.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   async function refreshAll() {
-    await Promise.all([loadDashboard(), loadOrders(), loadProducts()]);
+    await Promise.all([loadDashboard(), loadOrders(), loadProducts(), loadShipping()]);
     await syncWatch();
   }
 
@@ -1185,19 +1223,54 @@
     loadOrders().catch((error) => { ordersMessage.textContent = error.message; });
   });
 
+  function trackingValues(orderId) {
+    const box = orderList.querySelector(`[data-tracking-for="${CSS.escape(orderId)}"]`);
+    if (!box) return {};
+    return { courier: box.querySelector("[name=courier]").value, trackingNumber: box.querySelector("[name=trackingNumber]").value.trim() };
+  }
+
   orderList.addEventListener("click", async (event) => {
+    const edit = event.target.closest("[data-edit-tracking]");
+    if (edit) {
+      const box = orderList.querySelector(`[data-tracking-for="${CSS.escape(edit.dataset.editTracking)}"]`);
+      box.hidden = !box.hidden;
+      if (!box.hidden) box.querySelector("select").focus();
+      return;
+    }
+    const save = event.target.closest("[data-save-tracking]");
+    if (save) {
+      const orderId = save.dataset.saveTracking;
+      ordersMessage.textContent = "";
+      save.disabled = true;
+      try {
+        await window.PitstopApi.request(`/api/admin/orders/${encodeURIComponent(orderId)}/tracking`, {
+          method: "PATCH",
+          body: JSON.stringify(trackingValues(orderId)),
+        });
+        ordersMessage.textContent = `Tracking saved for order #${orderId}. The customer sees it on their Profile.`;
+        await refreshAll();
+      } catch (error) {
+        ordersMessage.textContent = error.message;
+        save.disabled = false;
+      }
+      return;
+    }
     const button = event.target.closest("[data-status]");
     if (!button) return;
     const { orderId, status } = button.dataset;
     if (status === "cancelled" && !window.confirm(`Cancel order #${orderId}? Its items will be returned to stock.`)) return;
+    const body = { status, ...(status === "shipped" ? trackingValues(orderId) : {}) };
+    if (status === "shipped" && !body.trackingNumber
+      && !window.confirm(`Mark order #${orderId} shipped without a tracking number? You can add it later.`)) return;
     ordersMessage.textContent = "";
     button.disabled = true;
     try {
       await window.PitstopApi.request(`/api/admin/orders/${encodeURIComponent(orderId)}`, {
         method: "PATCH",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(body),
       });
-      ordersMessage.textContent = `Order #${orderId} is now ${STATUS_LABELS[status].toLowerCase()}.`;
+      ordersMessage.textContent = `Order #${orderId} is now ${STATUS_LABELS[status].toLowerCase()}.`
+        + (status === "shipped" && body.trackingNumber ? " Tap WhatsApp on the order to send the customer their tracking number." : "");
       await refreshAll();
     } catch (error) {
       ordersMessage.textContent = error.message;

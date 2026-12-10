@@ -24,6 +24,8 @@ class StorefrontTests(unittest.TestCase):
         storefront.UPLOADS = Path(self.temp_dir.name) / "uploads"
         # Never send real email from tests, even once the shop has a mail password saved.
         self.sent_emails = []
+        # Order emails go to the shop address unless a test says otherwise.
+        storefront.NOTIFY_EMAIL = ""
         storefront.MAILER = self.sent_emails.append
         storefront.MAIL_PASSWORD_FILE = Path(self.temp_dir.name) / "mail_password"
         storefront.init_db()
@@ -147,7 +149,7 @@ class StorefrontTests(unittest.TestCase):
         return self.request_with_csrf(
             "POST",
             "/api/orders",
-            json={"name": "Collector", "phone": "+60 12-345 6789", "address": "1 Jalan Test, KL"},
+            json={"name": "Collector", "phone": "+60 12-345 6789", "address": "1 Jalan Test, KL", "region": "west"},
         )
 
     def test_order_takes_stock_and_clears_bag(self):
@@ -160,10 +162,88 @@ class StorefrontTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/cart").get_json()["items"], [])
         self.assertEqual(len(self.client.get("/api/orders").get_json()["orders"]), 1)
 
+    def test_shipping_fee_is_added_by_the_server(self):
+        # midnight-gt costs RM24: 3 of them is RM72, under the RM250 free-shipping line.
+        order = self.place_order().get_json()["order"]
+        self.assertEqual((order["region"], order["shippingFee"], order["total"]), ("west", 10.0, 82.0))
+        other = next(p for p in self.client.get("/api/products").get_json()["products"]
+                     if p["id"] != "midnight-gt" and p["stock"] > 0 and not p["preorder"])
+        self.request_with_csrf("PUT", f"/api/cart/{other['id']}", json={"quantity": 1})
+        price = other["price"]
+        response = self.request_with_csrf(
+            "POST", "/api/orders",
+            json={"name": "C", "phone": "0123456789", "address": "1 Jalan Test", "region": "east", "shippingFee": 0},
+        )
+        order_east = response.get_json()["order"]
+        expected_fee = 0.0 if price >= 250 else 12.0
+        # A shippingFee sent by the browser is ignored.
+        self.assertEqual((order_east["shippingFee"], order_east["total"]), (expected_fee, round(price + expected_fee, 2)))
+        # No region chosen: refused with a clear message.
+        self.request_with_csrf("PUT", "/api/cart/midnight-gt", json={"quantity": 1})
+        missing = self.request_with_csrf("POST", "/api/orders", json={"name": "C", "phone": "0123456789", "address": "x"})
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn("West or East", missing.get_json()["error"])
+
+    def test_free_shipping_and_admin_rates(self):
+        self.sign_in_admin()
+        rates = lambda body: self.request_with_csrf("PUT", "/api/admin/shipping", json=body)
+        self.assertEqual(rates({"west": -1, "east": 12, "freeFrom": 250}).status_code, 400)
+        saved = rates({"west": 8, "east": 15.5, "freeFrom": 70}).get_json()["shipping"]
+        self.assertEqual(saved, {"west": 8.0, "east": 15.5, "freeFrom": 70.0})
+        self.assertEqual(self.client.get("/api/products").get_json()["shipping"], saved)
+        self.request_with_csrf("POST", "/api/logout", json={})
+        self.refresh_csrf()
+        # RM72 is now over the RM70 line, so it ships free.
+        order = self.place_order().get_json()["order"]
+        self.assertEqual((order["shippingFee"], order["total"]), (0.0, 72.0))
+        # Empty "free from" means shipping is never free.
+        self.request_with_csrf("POST", "/api/logout", json={})
+        self.refresh_csrf()
+        self.request_with_csrf("POST", "/api/login", json={"email": "admin@example.com", "password": "correct horse 7"})
+        self.refresh_csrf()
+        self.assertIsNone(rates({"west": 8, "east": 15.5, "freeFrom": None}).get_json()["shipping"]["freeFrom"])
+
+    def test_tracking_number_when_shipped(self):
+        order_id = self.place_order().get_json()["order"]["id"]
+        self.request_with_csrf("POST", "/api/logout", json={})
+        self.refresh_csrf()
+        self.sign_in_admin()
+        status = lambda body: self.request_with_csrf("PATCH", f"/api/admin/orders/{order_id}", json=body)
+        tracking = lambda body: self.request_with_csrf("PATCH", f"/api/admin/orders/{order_id}/tracking", json=body)
+        self.assertEqual(status({"status": "confirmed"}).status_code, 200)
+        # Tracking can't be added before the order ships.
+        self.assertEqual(tracking({"courier": "jnt", "trackingNumber": "JT123456789"}).status_code, 409)
+        # A bad number or unknown courier is refused, and the order stays confirmed.
+        self.assertEqual(status({"status": "shipped", "courier": "jnt", "trackingNumber": "no!"}).status_code, 400)
+        self.assertEqual(status({"status": "shipped", "courier": "fedex", "trackingNumber": "AB12345"}).status_code, 400)
+        shipped = status({"status": "shipped", "courier": "jnt", "trackingNumber": " jt 1234 5678 "}).get_json()["order"]
+        self.assertEqual(
+            (shipped["status"], shipped["courierName"], shipped["trackingNumber"]),
+            ("shipped", "J&T Express", "JT12345678"),
+        )
+        self.assertTrue(shipped["trackingUrl"].startswith("https://"))
+        fixed = tracking({"courier": "ninjavan", "trackingNumber": "NVMY123456"}).get_json()["order"]
+        self.assertEqual((fixed["courier"], fixed["trackingNumber"]), ("ninjavan", "NVMY123456"))
+        # The customer sees it on their own order.
+        self.request_with_csrf("POST", "/api/logout", json={})
+        self.refresh_csrf()
+        self.request_with_csrf("POST", "/api/login", json={"email": "collector@example.com", "password": "correct horse 7"})
+        mine = self.client.get("/api/orders").get_json()["orders"][0]
+        self.assertEqual((mine["courierName"], mine["trackingNumber"]), ("Ninja Van", "NVMY123456"))
+
+    def test_shipping_without_tracking_is_allowed(self):
+        order_id = self.place_order().get_json()["order"]["id"]
+        self.request_with_csrf("POST", "/api/logout", json={})
+        self.refresh_csrf()
+        self.sign_in_admin()
+        self.request_with_csrf("PATCH", f"/api/admin/orders/{order_id}", json={"status": "confirmed"})
+        shipped = self.request_with_csrf("PATCH", f"/api/admin/orders/{order_id}", json={"status": "shipped"}).get_json()["order"]
+        self.assertEqual((shipped["status"], shipped["trackingNumber"]), ("shipped", ""))
+
     def test_order_rejects_empty_bag_and_missing_address(self):
         self.register_customer()
         response = self.request_with_csrf(
-            "POST", "/api/orders", json={"name": "C", "phone": "0123456789", "address": "Somewhere"}
+            "POST", "/api/orders", json={"name": "C", "phone": "0123456789", "address": "Somewhere", "region": "west"}
         )
         self.assertEqual(response.status_code, 400)
         self.request_with_csrf("PUT", "/api/cart/midnight-gt", json={"quantity": 1})
@@ -228,7 +308,7 @@ class StorefrontTests(unittest.TestCase):
             storefront.MAIL_PASSWORD_FILE.write_text("abcd efgh ijkl mnop", encoding="utf-8")
             self.request_with_csrf("PUT", "/api/cart/midnight-gt", json={"quantity": 1})
             order = self.request_with_csrf(
-                "POST", "/api/orders", json={"name": "Collector", "phone": "0123456789", "address": "1 Jalan Test"}
+                "POST", "/api/orders", json={"name": "Collector", "phone": "0123456789", "address": "1 Jalan Test", "region": "west"}
             ).get_json()["order"]
             [email] = self.sent_emails
             self.assertIn(f"New order #{order['id']}", email["Subject"])
@@ -237,6 +317,14 @@ class StorefrontTests(unittest.TestCase):
             self.assertIn("1 Jalan Test", email.get_content())
             self.request_with_csrf("POST", f"/api/orders/{order['id']}/cancel")
             self.assertIn("cancelled", self.sent_emails[-1]["Subject"])
+            # With notifyEmail set, alerts go there, still sent from the shop's address.
+            storefront.NOTIFY_EMAIL = "owner@example.com"
+            self.request_with_csrf("PUT", "/api/cart/midnight-gt", json={"quantity": 1})
+            self.request_with_csrf(
+                "POST", "/api/orders", json={"name": "Collector", "phone": "0123456789", "address": "1 Jalan Test", "region": "west"}
+            )
+            self.assertEqual(self.sent_emails[-1]["To"], "owner@example.com")
+            self.assertIn("shop@example.com", self.sent_emails[-1]["From"])
         finally:
             storefront.SHOP_EMAIL = original
 
@@ -423,7 +511,7 @@ class StorefrontTests(unittest.TestCase):
         self.assertTrue(self.client.get("/api/alerts").get_json()["items"][0]["ready"])
         self.request_with_csrf("PUT", "/api/cart/apex-track", json={"quantity": 1})
         response = self.request_with_csrf(
-            "POST", "/api/orders", json={"name": "C", "phone": "0123456789", "address": "1 Jalan Test"}
+            "POST", "/api/orders", json={"name": "C", "phone": "0123456789", "address": "1 Jalan Test", "region": "west"}
         )
         self.assertEqual(response.status_code, 201)
         self.assertEqual(self.client.get("/api/alerts").get_json()["items"], [])

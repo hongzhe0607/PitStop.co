@@ -68,12 +68,12 @@ Set these in the admin product editor under **Collector details** and **Close-up
 
 ## Orders and the dashboard
 
-Signed-in customers check out from their bag with a name, phone number, shipping address, and optional note. Placing an order takes the items out of stock and empties the bag. Customers can follow their orders on the Profile page. The site does not take payment; the shop arranges payment and shipping with the customer.
+Signed-in customers check out from their bag with a name, phone number, shipping address, West or East Malaysia, and optional note. Shipping is added at checkout (by default RM10 West, RM12 East, free from RM250); change the rates under **Shipping rates** on the admin Overview, and leave "Free shipping from" empty to never ship free. The server works out the fee, so customers see the same total in the bag, the order, the admin page, and emails. Placing an order takes the items out of stock and empties the bag. Customers can follow their orders on the Profile page. The site does not take payment; the shop arranges payment and shipping with the customer.
 
 Admins open **Admin** in the header to reach the shop dashboard, which has three tabs:
 
 - **Dashboard** — sales (confirmed, shipped, and completed orders), orders waiting for confirmation, customers, stock, the order flow, recent orders, stock alerts (2 or fewer left), and best sellers.
-- **Orders** — every order with the customer's contact details. Move an order Pending → Confirmed → Shipped → Completed, or cancel a pending or confirmed order to return its items to stock.
+- **Orders** — every order with the customer's contact details. Move an order Pending → Confirmed → Shipped → Completed, or cancel a pending or confirmed order to return its items to stock. Before **Mark shipped**, choose the courier (J&T Express, Pos Laju, Ninja Van, DHL eCommerce, or Other) and type the tracking number; it's optional and can be added or fixed later with **Edit tracking**. The customer sees it on their Profile with **Copy number** and **Track parcel** (the courier's official tracking page), and the order's **WhatsApp** button pre-writes a message with the tracking number.
 - **Products** — add, edit, and delete listings and stock.
 
 Customers can cancel their own order from the Profile page while it is still **Pending**; the items go back into stock. Once the shop confirms it, only the shop can cancel.
@@ -89,7 +89,7 @@ Stock is always checked again by the server when adding to the bag and at checko
 ### Hearing about new orders
 
 - **On the admin page:** click **Order alerts** at the top once. While the admin page is open (a background tab is fine), each new order plays a chime, shows a banner, and pops up a notification. The page checks every 30 seconds.
-- **By email:** the shop email (`shopEmail`) gets an email for every new or cancelled order. Gmail needs an *App Password* for this, not the normal password:
+- **By email:** every new or cancelled order is emailed from the shop's Gmail (`shopEmail`) to `notifyEmail` in `data/settings.json` (your own address). Leave `notifyEmail` out to send to the shop address itself, but note that Gmail may block an account emailing itself. Customers' "Forgot password?" emails are sent from the same account. Gmail needs an *App Password* for this, not the normal password:
   1. Turn on 2-Step Verification for the shop's Google account, then create an App Password at <https://myaccount.google.com/apppasswords>.
   2. Stop the app and run `python app.py set-mail-password`. Paste the 16-letter code when asked (it stays hidden). A test email is sent straight away.
   3. Start the app again.

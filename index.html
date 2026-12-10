@@ -113,6 +113,8 @@
             <a href="diecast.html">Diecast</a>
             <a href="about.html">About us</a>
             <a href="contact.html">Contact</a>
+            <a href="shipping.html">Shipping</a>
+            <a href="privacy.html">Privacy</a>
             <a class="footer-instagram" href="https://www.instagram.com/pitstop.co.my/" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="3.5" width="17" height="17" rx="5"></rect><circle cx="12" cy="12" r="4"></circle><circle cx="17.2" cy="6.8" r="1"></circle></svg>Instagram</a><!-- facebook-link -->
           </nav>
         </div>
@@ -133,13 +135,20 @@
       <div class="cart-empty"><p>Your bag is empty.</p><button class="contact-link continue-shopping" type="button">Continue shopping</button></div>
       <div class="cart-footer" hidden>
         <div class="cart-subtotal"><span>Subtotal</span><strong>RM0.00</strong></div>
-        <p>Payment and shipping are arranged with the shop after you place your order.</p>
+        <p class="shipping-note"></p>
+        <p>Payment is arranged with the shop after you place your order.</p>
         <button class="checkout-link checkout-start" type="button">Checkout</button>
         <form class="checkout-form" hidden>
           <label>Name for the order<input name="name" autocomplete="name" maxlength="80" required></label>
           <label>Phone number<input name="phone" type="tel" autocomplete="tel" maxlength="30" required></label>
           <label>Shipping address<textarea name="address" rows="3" autocomplete="street-address" maxlength="500" required></textarea></label>
+          <label>Ship to<select name="region" required>
+            <option value="">Choose West or East</option>
+            <option value="west">West (Peninsular Malaysia)</option>
+            <option value="east">East (Sabah, Sarawak, Labuan)</option>
+          </select></label>
           <label>Note for the shop (optional)<textarea name="note" rows="2" maxlength="500"></textarea></label>
+          <div class="checkout-totals" aria-live="polite"></div>
           <p class="form-message checkout-message" role="alert"></p>
           <button class="checkout-link" type="submit">Place order</button>
           <button class="contact-link checkout-back" type="button">Back to bag</button>

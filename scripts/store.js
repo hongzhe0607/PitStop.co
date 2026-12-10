@@ -37,6 +37,7 @@
   let currentUser = null;
   let shopEmail = "";
   let shopWhatsapp = "";
+  let shipping = { west: 10, east: 12, freeFrom: 250 };
   let detailQuantity = 1;
   let toastTimer;
   let placedOrder = null;
@@ -687,21 +688,70 @@
     cartEmpty.innerHTML = "<p>Your bag is empty.</p><button class=\"contact-link continue-shopping\" type=\"button\">Continue shopping</button>";
     cartEmpty.hidden = cart.length > 0;
     cartFooter.hidden = cart.length === 0;
-    const subtotal = cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
-    document.querySelector(".cart-subtotal strong").textContent = formatPrice(subtotal);
+    document.querySelector(".cart-subtotal strong").textContent = formatPrice(bagSubtotal());
+    renderShippingNote();
+    if (!checkoutForm.hidden) renderCheckoutTotals();
     if (!cart.length) setCheckoutOpen(false);
+  }
+
+  function shippingFor(region, subtotal) {
+    if (shipping.freeFrom !== null && subtotal >= shipping.freeFrom) return 0;
+    return region ? shipping[region] : null;
+  }
+
+  function bagSubtotal() {
+    return cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
+  }
+
+  // The Shipping page lists the live rates from the admin settings.
+  function renderShippingPage() {
+    const list = document.querySelector("#shipping-rates");
+    if (!list) return;
+    const row = (label, value) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`;
+    list.innerHTML = row("West Malaysia (Peninsular)", formatPrice(shipping.west))
+      + row("East Malaysia (Sabah, Sarawak, Labuan)", formatPrice(shipping.east))
+      + (shipping.freeFrom === null ? "" : row("Free shipping", `On orders of ${formatPrice(shipping.freeFrom)} or more`));
+  }
+
+  function renderShippingNote() {
+    const note = cartFooter.querySelector(".shipping-note");
+    if (!note) return;
+    const subtotal = bagSubtotal();
+    const rates = `Shipping ${formatPrice(shipping.west)} to West Malaysia, ${formatPrice(shipping.east)} to East Malaysia.`;
+    if (shipping.freeFrom === null) {
+      note.textContent = rates;
+    } else if (subtotal >= shipping.freeFrom) {
+      note.textContent = "Your order ships free.";
+      note.classList.add("is-free");
+      return;
+    } else {
+      note.textContent = `${rates} Add ${formatPrice(shipping.freeFrom - subtotal)} more for free shipping.`;
+    }
+    note.classList.remove("is-free");
+  }
+
+  function renderCheckoutTotals() {
+    const box = checkoutForm.querySelector(".checkout-totals");
+    if (!box) return;
+    const subtotal = bagSubtotal();
+    const fee = shippingFor(checkoutForm.elements.region.value, subtotal);
+    const feeText = fee === null ? "Choose West or East" : fee === 0 ? "Free" : formatPrice(fee);
+    box.innerHTML = `<div><span>Items</span><span>${formatPrice(subtotal)}</span></div>
+      <div><span>Shipping</span><span>${feeText}</span></div>
+      <div class="checkout-total"><span>Total</span><strong>${fee === null ? "–" : formatPrice(subtotal + fee)}</strong></div>`;
   }
 
   function renderOrderDone() {
     const order = placedOrder;
     const lines = order.items.map((item) => `• ${item.name} × ${item.quantity}`).join("\n");
-    const message = `Hi PitStop.co, I just placed order #${order.id} on the website.\n${lines}\nTotal: ${formatPrice(order.subtotal)}\nName: ${order.name}`;
+    const message = `Hi PitStop.co, I just placed order #${order.id} on the website.\n${lines}\nShipping: ${order.shippingFee ? formatPrice(order.shippingFee) : "Free"}\nTotal: ${formatPrice(order.total)}\nName: ${order.name}`;
     orderDone.innerHTML = `
       <div class="order-done-mark" aria-hidden="true">✓</div>
       <h3>Order #${order.id} placed</h3>
       <p>Thank you! The shop will contact you at <strong>${escapeHtml(order.phone)}</strong> to arrange payment and delivery.</p>
       <ul class="order-done-items">${order.items.map((item) => `<li><span>${escapeHtml(item.name)} × ${item.quantity}</span><span>${formatPrice(item.price * item.quantity)}</span></li>`).join("")}
-        <li class="order-done-total"><span>Total</span><strong>${formatPrice(order.subtotal)}</strong></li></ul>
+        <li><span>Shipping</span><span>${order.shippingFee ? formatPrice(order.shippingFee) : "Free"}</span></li>
+        <li class="order-done-total"><span>Total</span><strong>${formatPrice(order.total)}</strong></li></ul>
       ${shopWhatsapp ? `<a class="whatsapp-button order-done-whatsapp" href="${escapeHtml(whatsappLink(message))}" target="_blank" rel="noopener noreferrer">${WHATSAPP_ICON}Send my order on WhatsApp</a>
       <p class="order-done-hint">Optional, but it gets your order sorted faster.</p>` : ""}
       <a class="contact-link" href="profile.html#orders">View my orders</a>
@@ -726,10 +776,12 @@
     try {
       if (!savedDetails) {
         const { orders } = await window.PitstopApi.request("/api/orders");
-        savedDetails = orders[0] ? { phone: orders[0].phone, address: orders[0].address } : {};
+        savedDetails = orders[0] ? { phone: orders[0].phone, address: orders[0].address, region: orders[0].region } : {};
       }
       if (!fields.phone.value && savedDetails.phone) fields.phone.value = savedDetails.phone;
       if (!fields.address.value && savedDetails.address) fields.address.value = savedDetails.address;
+      if (!fields.region.value && savedDetails.region) fields.region.value = savedDetails.region;
+      renderCheckoutTotals();
     } catch {
       // Not important: the customer can type them.
     }
@@ -742,6 +794,7 @@
     cartPanel.classList.toggle("is-checkout", open);
     if (!open) return;
     renderCheckoutSummary();
+    renderCheckoutTotals();
     if (!checkoutForm.elements.name.value && currentUser) checkoutForm.elements.name.value = currentUser.name;
     checkoutForm.querySelector(".checkout-message").textContent = "";
     checkoutForm.elements.name.focus();
@@ -765,6 +818,11 @@
       const catalog = await window.PitstopApi.request("/api/products");
       let changed = JSON.stringify(catalog.products) !== JSON.stringify(products);
       products = catalog.products;
+      if (catalog.shipping && JSON.stringify(catalog.shipping) !== JSON.stringify(shipping)) {
+        shipping = catalog.shipping;
+        renderCart();
+        renderShippingPage();
+      }
       if (currentUser) {
         const [bag, alertResult] = await Promise.all([
           window.PitstopApi.request("/api/cart"),
@@ -1060,6 +1118,8 @@
       categories = catalog.categories;
       shopEmail = catalog.shopEmail || "";
       shopWhatsapp = catalog.whatsapp || "";
+      if (catalog.shipping) shipping = catalog.shipping;
+      renderShippingPage();
       renderShopEmail();
       renderShopWhatsapp();
       brands.forEach((brand) => {
@@ -1216,6 +1276,7 @@
   overlay.addEventListener("click", () => setCartOpen(false));
   checkoutStart.addEventListener("click", () => setCheckoutOpen(true));
   checkoutForm.querySelector(".checkout-back").addEventListener("click", () => setCheckoutOpen(false));
+  checkoutForm.elements.region.addEventListener("change", renderCheckoutTotals);
   checkoutForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const message = checkoutForm.querySelector(".checkout-message");
@@ -1230,10 +1291,11 @@
           name: values.get("name"),
           phone: values.get("phone"),
           address: values.get("address"),
+          region: values.get("region"),
           note: values.get("note"),
         }),
       });
-      savedDetails = { phone: result.order.phone, address: result.order.address };
+      savedDetails = { phone: result.order.phone, address: result.order.address, region: result.order.region };
       checkoutForm.reset();
       cart = [];
       setCheckoutOpen(false);
