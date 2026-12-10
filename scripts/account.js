@@ -4,6 +4,8 @@
       super(message);
       this.status = status;
       this.body = body;
+      // Extra details the server sent with the error, such as currentStock.
+      this.data = body;
     }
   }
 

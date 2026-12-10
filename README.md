@@ -78,6 +78,14 @@ Admins open **Admin** in the header to reach the shop dashboard, which has three
 
 Customers can cancel their own order from the Profile page while it is still **Pending**; the items go back into stock. Once the shop confirms it, only the shop can cancel.
 
+### Pages that update by themselves
+
+- **Admin page:** every 30 seconds (and when you switch back to its tab) it checks for new orders, customer cancellations, and stock changes made elsewhere (for example in another tab), and reloads the numbers. A banner says what happened. Your own changes on that page are not announced back to you.
+- **Customer's Profile page:** order progress and alerts refresh every minute and when the customer returns to the tab, with a note such as "Good news: the shop confirmed order #12."
+- **Shop pages:** stock, the bag, and "back in stock" alerts refresh every 2 minutes and when the customer returns to the tab. If a model in their bag sells out meanwhile, the bag updates and they are told.
+
+Stock is always checked again by the server when adding to the bag and at checkout, so an out-of-date page can never sell more than is in stock.
+
 ### Hearing about new orders
 
 - **On the admin page:** click **Order alerts** at the top once. While the admin page is open (a background tab is fine), each new order plays a chime, shows a banner, and pops up a notification. The page checks every 30 seconds.

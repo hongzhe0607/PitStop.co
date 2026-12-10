@@ -11,7 +11,7 @@
     const user = await window.PitstopApi.getUser();
     if (!user) {
       window.location.replace(`/login.html?next=${encodeURIComponent("/profile.html")}`);
-      return;
+      return false;
     }
     nameField.value = user.name;
     emailField.value = user.email;
@@ -20,6 +20,7 @@
     roleLabel.classList.toggle("is-admin", user.role === "admin");
     document.querySelector("#admin-shortcut").hidden = user.role !== "admin";
     await Promise.all([loadOrders(), loadAlerts(), loadSavedCount()]);
+    return true;
   }
 
   function renderIdentity(user) {
@@ -64,6 +65,7 @@
     return empty;
   }
 
+  const releaseFormat = new Intl.DateTimeFormat("en-MY", { day: "numeric", month: "short", year: "numeric" });
   const alertList = document.querySelector("#my-alert-list");
   const alertsMessage = document.querySelector("#alerts-message");
 
@@ -78,7 +80,7 @@
       link.textContent = product.name;
       const state = document.createElement("small");
       if (ready) state.textContent = kind === "preorder" ? "Out now! Buy it before it sells out." : "Back in stock! Buy it before it sells out.";
-      else if (kind === "preorder") state.textContent = product.releaseDate ? `Pre-order · releases ${product.releaseDate}` : "Pre-order · release date to be confirmed";
+      else if (kind === "preorder") state.textContent = product.releaseDate ? `Pre-order · releases ${releaseFormat.format(new Date(`${product.releaseDate}T00:00:00`))}` : "Pre-order · release date to be confirmed";
       else state.textContent = "Sold out · we're watching for a restock";
       info.append(link, state);
       const remove = document.createElement("button");
@@ -122,10 +124,30 @@
     }
   });
 
-  async function loadOrders() {
+  // Each order's status at the last check, so changes made by the shop can be pointed out.
+  let orderStatuses = null;
+  const STATUS_NEWS = {
+    confirmed: (id) => `Good news: the shop confirmed order #${id}.`,
+    shipped: (id) => `Order #${id} is on its way!`,
+    completed: (id) => `Order #${id} is complete. Enjoy your model!`,
+    cancelled: (id) => `Order #${id} was cancelled. Contact the shop if you have questions.`,
+  };
+
+  async function loadOrders({ live = false } = {}) {
     const list = document.querySelector("#my-order-list");
     try {
       const { orders } = await window.PitstopApi.request("/api/orders");
+      const statuses = new Map(orders.map((order) => [order.id, order.status]));
+      if (live && orderStatuses) {
+        const same = statuses.size === orderStatuses.size
+          && [...statuses].every(([id, status]) => orderStatuses.get(id) === status);
+        if (same) return;
+        const news = orders
+          .filter((order) => orderStatuses.has(order.id) && orderStatuses.get(order.id) !== order.status)
+          .map((order) => (STATUS_NEWS[order.status] || ((id) => `Order #${id} was updated.`))(order.id));
+        if (news.length) document.querySelector("#orders-message").textContent = news.join(" ");
+      }
+      orderStatuses = statuses;
       list.replaceChildren(...orders.map((order) => window.PitstopOrders.renderOrder(order)));
       setStat("orders", orders.length);
       if (!orders.length) {
@@ -155,9 +177,34 @@
     }
   });
 
-  initialize().catch((error) => {
+  initialize().then(startLiveUpdates).catch((error) => {
     message.textContent = `Could not load your profile: ${error.message}`;
   });
+
+  // Order progress and alerts refresh by themselves: every minute while the page
+  // is on screen, and straight away when the customer comes back to the tab.
+  let alertsSnapshot = "";
+
+  async function refreshLive() {
+    if (document.hidden) return;
+    await loadOrders({ live: true });
+    try {
+      const { items } = await window.PitstopApi.request("/api/alerts");
+      const snapshot = JSON.stringify(items.map((item) => [item.product.id, item.ready, item.product.releaseDate]));
+      if (snapshot !== alertsSnapshot) {
+        alertsSnapshot = snapshot;
+        renderAlerts(items);
+      }
+    } catch {
+      // Try again next time.
+    }
+  }
+
+  function startLiveUpdates(signedIn) {
+    if (!signedIn) return;
+    window.setInterval(refreshLive, 60000);
+    document.addEventListener("visibilitychange", refreshLive);
+  }
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();

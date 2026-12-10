@@ -53,7 +53,8 @@
       edit.type = "button";
       edit.dataset.editStock = product.id;
       const ready = product.stock > 0 && !product.preorder;
-      const state = product.preorder ? "Pre-order" : ready ? "Back in stock" : "Sold out";
+      let state = product.preorder ? "Pre-order" : ready ? "Back in stock" : "Sold out";
+      if (product.available === false) state = "Hidden from shop, so customers can't see it";
       edit.append(element("strong", "", product.name), element("small", "", `${waiting} waiting · ${state}`));
       const mail = element("a", "dash-link", "Email list");
       const subject = ready ? `${product.name} is available at PitStop.co` : `Update on ${product.name} from PitStop.co`;
@@ -77,7 +78,8 @@
     document.querySelector("#stat-customers").textContent = data.customers;
     document.querySelector("#stat-customers-sub").textContent = `${data.unitsInBags} ${data.unitsInBags === 1 ? "item" : "items"} waiting in bags`;
     document.querySelector("#stat-stock").textContent = data.unitsInStock;
-    document.querySelector("#stat-stock-sub").textContent = `${data.products} products · ${data.soldOut} sold out · ${formatPrice(data.stockValue)} value`;
+    const hiddenNote = data.hiddenProducts ? ` (+${data.hiddenProducts} hidden)` : "";
+    document.querySelector("#stat-stock-sub").textContent = `${data.products} on sale${hiddenNote} · ${data.soldOut} sold out · ${formatPrice(data.stockValue)} value`;
 
     const badge = document.querySelector("#pending-badge");
     badge.hidden = counts.pending === 0;
@@ -151,6 +153,7 @@
 
   async function refreshAll() {
     await Promise.all([loadDashboard(), loadOrders(), loadProducts()]);
+    await syncWatch();
   }
 
   function editProduct(productId) {
@@ -187,7 +190,8 @@
       window.PitstopApi.request("/api/products"),
     ]);
     products = result.products;
-    renderProducts();
+    // Don't redraw the list under the admin while they're typing a stock number in it.
+    if (!productList.contains(document.activeElement) || document.activeElement.tagName !== "INPUT") renderProducts();
     loadChoices(catalog);
   }
 
@@ -377,6 +381,7 @@
       // A product hidden or shown may no longer match the current filter.
       if ("available" in changes && productFilter.value !== "all") renderProducts();
       loadDashboard().catch(() => {});
+      syncWatch();
     } catch (error) {
       // Put the row back the way the server has it, then say why.
       const product = products.find((entry) => entry.id === productId);
@@ -1014,6 +1019,7 @@
   const pageTitle = document.title;
   let alertsOn = localStorage.getItem("pitstopOrderAlerts") === "on";
   let lastOrderId = null;
+  let lastVersion = null;
   let audio = null;
 
   function renderAlertsButton() {
@@ -1074,15 +1080,42 @@
     note.textContent = "Order emails are off. To get an email for every order, run python app.py set-mail-password once (see the README).";
   }
 
+  function announceCancel(change) {
+    document.querySelector("#new-order-text").textContent =
+      `${change.name} cancelled order #${change.id}. Its items are back in stock.`;
+    banner.hidden = false;
+    if (document.hidden) document.title = `Order cancelled | ${pageTitle}`;
+  }
+
+  function rememberShopState(data) {
+    lastOrderId = data.latestId;
+    lastVersion = data.version;
+  }
+
+  // After the admin's own changes: note the new state so they aren't announced back.
+  async function syncWatch() {
+    try {
+      rememberShopState(await window.PitstopApi.request("/api/admin/orders/latest"));
+    } catch {
+      // The next check will catch up.
+    }
+  }
+
   async function checkForOrders() {
     try {
       const data = await window.PitstopApi.request("/api/admin/orders/latest");
       renderEmailNote(data.emailAlerts);
-      if (lastOrderId !== null && data.latestId > lastOrderId) {
-        announceOrder(data, data.latestId - lastOrderId);
-        await refreshAll();
+      if (lastOrderId === null || lastVersion === null) {
+        rememberShopState(data);
+        return;
       }
-      lastOrderId = data.latestId;
+      if (data.version === lastVersion) return;
+      // Something changed elsewhere: a new order, a customer cancelling, or an edit in another tab.
+      const newOrders = data.latestId - lastOrderId;
+      rememberShopState(data);
+      if (newOrders > 0) announceOrder(data, newOrders);
+      else if (data.lastChange?.status === "cancelled") announceCancel(data.lastChange);
+      await refreshAll();
     } catch {
       // Offline for a moment or signed out; try again next time.
     }

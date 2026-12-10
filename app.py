@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import html
 import json
 import math
@@ -1165,14 +1166,16 @@ def admin_dashboard():
     orders_30_days = db.execute(
         "SELECT COUNT(*) FROM orders WHERE status != 'cancelled' AND created_at >= ?", (month_ago,)
     ).fetchone()[0]
+    # Hidden listings aren't on sale, so they stay out of the stock figures.
     stock = db.execute(
         """
         SELECT COUNT(*) AS products, COALESCE(SUM(stock), 0) AS units,
             COALESCE(SUM(price * stock), 0) AS value,
-            COALESCE(SUM(stock = 0 AND preorder = 0 AND available = 1), 0) AS sold_out
-        FROM products
+            COALESCE(SUM(stock = 0 AND preorder = 0), 0) AS sold_out
+        FROM products WHERE available = 1
         """
     ).fetchone()
+    hidden = db.execute("SELECT COUNT(*) FROM products WHERE available = 0").fetchone()[0]
     # Pre-orders and hidden listings aren't on sale, so running low doesn't matter for them.
     stock_alerts = db.execute(
         """
@@ -1216,6 +1219,7 @@ def admin_dashboard():
         customers=db.execute("SELECT COUNT(*) FROM users WHERE role = 'customer'").fetchone()[0],
         unitsInBags=db.execute("SELECT COALESCE(SUM(quantity), 0) FROM cart_items").fetchone()[0],
         products=stock["products"],
+        hiddenProducts=hidden,
         unitsInStock=stock["units"],
         stockValue=round(stock["value"], 2),
         soldOut=stock["sold_out"],
@@ -1232,11 +1236,30 @@ def admin_latest_order():
     db = get_db()
     latest = db.execute("SELECT id, customer_name, subtotal FROM orders ORDER BY id DESC LIMIT 1").fetchone()
     pending = db.execute("SELECT COUNT(*) FROM orders WHERE status = 'pending'").fetchone()[0]
+    # The order changed most recently: a customer cancelling shows up here.
+    changed = db.execute(
+        "SELECT id, status, customer_name, updated_at FROM orders ORDER BY updated_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    stock = db.execute(
+        """
+        SELECT COALESCE(group_concat(id || ':' || stock || ':' || price || ':' || preorder || ':' || available, ','), '')
+        FROM (SELECT * FROM products ORDER BY id)
+        """
+    ).fetchone()[0]
+    # Changes whenever an order or a product's stock, price, or status changes, so an
+    # open admin page knows to reload (for example after a customer cancels, or an edit in another tab).
+    version = hashlib.sha256(
+        f"{changed['updated_at'] if changed else ''}|{latest['id'] if latest else 0}|{stock}".encode()
+    ).hexdigest()[:16]
     return jsonify(
         latestId=latest["id"] if latest else 0,
         latestName=latest["customer_name"] if latest else "",
         latestTotal=latest["subtotal"] if latest else 0,
         pending=pending,
+        version=version,
+        lastChange={
+            "id": changed["id"], "status": changed["status"], "name": changed["customer_name"],
+        } if changed else None,
         emailAlerts=bool(SHOP_EMAIL and mail_password()),
     )
 

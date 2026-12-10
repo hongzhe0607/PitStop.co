@@ -181,10 +181,12 @@
     if (categoryTiles) {
       categoryTiles.innerHTML = categories.map((category, index) => {
         const count = products.filter((product) => product.category === category).length;
+        // An empty category says "Coming soon" rather than "0 models".
+        const label = count ? `${count} ${count === 1 ? "model" : "models"} →` : "Coming soon";
         return `<a class="category-tile tile-${index % 3}" href="diecast.html?category=${encodeURIComponent(category)}">
             <svg viewBox="0 0 240 140" aria-hidden="true" focusable="false">${CAR_PATHS}</svg>
             <span class="category-name">${escapeHtml(category)}</span>
-            <span class="category-count">${count} ${count === 1 ? "model" : "models"} →</span>
+            <span class="category-count">${label}</span>
           </a>`;
       }).join("");
     }
@@ -221,6 +223,7 @@
     setIfOption(categoryFilter, params.get("category"));
     setIfOption(brandFilter, params.get("brand"));
     setIfOption(sortFilter, params.get("sort"));
+    setIfOption(stockFilter, params.get("stock"));
     savedFilter.setAttribute("aria-pressed", String(params.get("saved") === "1"));
   }
 
@@ -230,6 +233,7 @@
     if (categoryFilter.value !== "All") params.set("category", categoryFilter.value);
     if (brandFilter.value !== "All") params.set("brand", brandFilter.value);
     if (sortFilter.value !== "featured") params.set("sort", sortFilter.value);
+    if (stockFilter.value !== "all") params.set("stock", stockFilter.value);
     if (savedFilter.getAttribute("aria-pressed") === "true") params.set("saved", "1");
     const query = params.toString();
     history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
@@ -262,9 +266,14 @@
     });
     grid.innerHTML = sortProducts(matches, sortFilter.value).map(productMarkup).join("");
     emptyState.hidden = matches.length > 0;
-    emptyState.textContent = savedOnly && !wishlist.size
-      ? "You haven't saved any models yet. Tap the heart on a model to save it."
-      : "No models match those filters. Try changing your search.";
+    const categoryIsEmpty = category !== "All" && !products.some((product) => product.category === category);
+    if (savedOnly && !wishlist.size) {
+      emptyState.textContent = "You haven't saved any models yet. Tap the heart on a model to save it.";
+    } else if (categoryIsEmpty) {
+      emptyState.textContent = `${category} models are coming soon. Follow us on Instagram or Facebook to hear when they arrive, or set Category to All to see what's in the shop now.`;
+    } else {
+      emptyState.textContent = "No models match those filters. Try changing your search.";
+    }
     resultCount.textContent = `${matches.length} ${matches.length === 1 ? "model" : "models"}`;
     writeCatalogParams();
   }
@@ -744,6 +753,47 @@
     renderAll();
   }
 
+  // Stock, the bag, and alerts refresh when the customer comes back to the tab
+  // and every 2 minutes while the page is on screen. The page only redraws if something changed.
+  let liveBusy = false;
+
+  async function refreshLive() {
+    if (document.hidden || liveBusy || !products.length) return;
+    liveBusy = true;
+    try {
+      const catalog = await window.PitstopApi.request("/api/products");
+      let changed = JSON.stringify(catalog.products) !== JSON.stringify(products);
+      products = catalog.products;
+      if (currentUser) {
+        const [bag, alertResult] = await Promise.all([
+          window.PitstopApi.request("/api/cart"),
+          window.PitstopApi.request("/api/alerts"),
+        ]);
+        if (JSON.stringify(bag.items) !== JSON.stringify(cart)) {
+          const countBefore = cart.reduce((sum, item) => sum + item.quantity, 0);
+          cart = bag.items;
+          renderCart();
+          if (!checkoutForm.hidden) renderCheckoutSummary();
+          if (cart.reduce((sum, item) => sum + item.quantity, 0) < countBefore) {
+            showToast("Some models in your bag just sold out, so your bag was updated.");
+          }
+          changed = true;
+        }
+        const alertKey = (items) => JSON.stringify(items.map((item) => [item.product.id, item.ready]));
+        if (alertKey(alertResult.items) !== alertKey([...alerts.values()])) {
+          setAlerts(alertResult.items);
+          announceReadyAlerts();
+          changed = true;
+        }
+      }
+      if (changed) renderAll();
+    } catch {
+      // Offline for a moment; try again next time.
+    } finally {
+      liveBusy = false;
+    }
+  }
+
   function mailtoAddress() {
     return encodeURIComponent(shopEmail).replace("%40", "@");
   }
@@ -1003,7 +1053,9 @@
       currentUser = await window.PitstopApi.getUser();
       const catalog = await window.PitstopApi.request("/api/products");
       products = catalog.products;
-      brands = catalog.brands;
+      // Only offer brands that have models, so no brand link leads to an empty page.
+      // Every category stays, so customers can pick Diecast, Resin, or Diorama.
+      brands = catalog.brands.filter((brand) => products.some((product) => product.make === brand));
       categories = catalog.categories;
       shopEmail = catalog.shopEmail || "";
       shopWhatsapp = catalog.whatsapp || "";
@@ -1210,5 +1262,8 @@
   });
   cartPanel.inert = true;
   setUpReveal();
-  initialize();
+  initialize().then(() => {
+    window.setInterval(refreshLive, 120000);
+    document.addEventListener("visibilitychange", refreshLive);
+  });
 })();

@@ -258,6 +258,29 @@ class StorefrontTests(unittest.TestCase):
         self.assertEqual((latest["latestName"], latest["pending"]), ("Collector", 1))
         self.assertGreater(latest["latestId"], 0)
 
+    def test_admin_check_notices_cancellations_and_stock_changes(self):
+        order_id = self.place_order().get_json()["order"]["id"]
+
+        def switch_to(email):
+            self.request_with_csrf("POST", "/api/logout", json={})
+            self.refresh_csrf()
+            self.request_with_csrf("POST", "/api/login", json={"email": email, "password": "correct horse 7"})
+            self.refresh_csrf()
+
+        self.sign_in_admin()
+        before = self.client.get("/api/admin/orders/latest").get_json()
+        switch_to("collector@example.com")
+        self.request_with_csrf("POST", f"/api/orders/{order_id}/cancel")
+        switch_to("admin@example.com")
+        after = self.client.get("/api/admin/orders/latest").get_json()
+        self.assertNotEqual(after["version"], before["version"])
+        self.assertEqual(after["latestId"], before["latestId"])
+        self.assertEqual(after["lastChange"], {"id": order_id, "status": "cancelled", "name": "Collector"})
+        # Nothing changed: same version, so the admin page doesn't reload for nothing.
+        self.assertEqual(self.client.get("/api/admin/orders/latest").get_json()["version"], after["version"])
+        self.request_with_csrf("PATCH", "/api/admin/products/midnight-gt/quick", json={"stock": 9})
+        self.assertNotEqual(self.client.get("/api/admin/orders/latest").get_json()["version"], after["version"])
+
     def test_missing_page_is_friendly(self):
         response = self.client.get("/no-such-page")
         self.assertEqual(response.status_code, 404)
@@ -520,6 +543,20 @@ class StorefrontTests(unittest.TestCase):
         quick("apex-track", {"preorder": False})
         dashboard = self.client.get("/api/admin/dashboard").get_json()
         self.assertEqual((dashboard["soldOut"], len(dashboard["stockAlerts"])), (1, 1))
+
+    def test_dashboard_stock_leaves_out_hidden_products(self):
+        self.sign_in_admin()
+        quick = lambda product_id, body: self.request_with_csrf(
+            "PATCH", f"/api/admin/products/{product_id}/quick", json=body
+        )
+        before = self.client.get("/api/admin/dashboard").get_json()
+        product = next(p for p in self.client.get("/api/admin/products").get_json()["products"] if p["stock"] > 0)
+        quick(product["id"], {"available": False})
+        after = self.client.get("/api/admin/dashboard").get_json()
+        self.assertEqual(after["products"], before["products"] - 1)
+        self.assertEqual(after["hiddenProducts"], before["hiddenProducts"] + 1)
+        self.assertEqual(after["unitsInStock"], before["unitsInStock"] - product["stock"])
+        self.assertAlmostEqual(after["stockValue"], before["stockValue"] - product["stock"] * product["price"], places=2)
 
     def test_favicon(self):
         response = self.client.get("/favicon.ico")
