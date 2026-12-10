@@ -172,17 +172,18 @@
     if (heroStats) {
       const inStock = products.filter(canBuy).length;
       const brandCount = new Set(products.map((product) => product.make)).size;
+      const preorders = products.filter((product) => product.preorder).length;
       heroStats.innerHTML = [
         [products.length, products.length === 1 ? "model" : "models"],
         [inStock, "in stock now"],
-        [brandCount, brandCount === 1 ? "brand" : "brands"],
+        preorders ? [preorders, preorders === 1 ? "on pre-order" : "on pre-order"] : [brandCount, brandCount === 1 ? "brand" : "brands"],
       ].map(([value, label]) => `<li><strong>${value}</strong><span>${label}</span></li>`).join("");
     }
     if (categoryTiles) {
       categoryTiles.innerHTML = categories.map((category, index) => {
         const count = products.filter((product) => product.category === category).length;
         // An empty category says "Coming soon" rather than "0 models".
-        const label = count ? `${count} ${count === 1 ? "model" : "models"} →` : "Coming soon";
+        const label = count ? `${count} ${count === 1 ? "model" : "models"}` : "Coming soon";
         return `<a class="category-tile tile-${index % 3}" href="diecast.html?category=${encodeURIComponent(category)}">
             <svg viewBox="0 0 240 140" aria-hidden="true" focusable="false">${CAR_PATHS}</svg>
             <span class="category-name">${escapeHtml(category)}</span>
@@ -454,7 +455,7 @@
     const car = `<svg viewBox="50 34 175 72" aria-hidden="true" focusable="false">${CAR_PATHS}</svg>`;
     section.innerHTML = `
       <div class="section-heading">
-        <div><p class="eyebrow">HOW BIG IS IT?</p><h2 id="scale-heading">Size check</h2></div>
+        <div><h2 id="scale-heading">Size check</h2></div>
       </div>
       <p class="scale-summary">This ${escapeHtml(`1:${ratio}`)} model is about <strong>${(thisMm / 10).toFixed(1)} cm</strong> long, ${sizeComparison(thisMm)}.${product.lengthMm ? "" : " <span>Estimated from a 4.5 m car. Real lengths vary by model.</span>"}</p>
       <div class="scale-shelf-wrap">
@@ -541,7 +542,7 @@
     const outbound = 'target="_blank" rel="noopener noreferrer nofollow"';
     section.innerHTML = `
       <div class="section-heading">
-        <div><p class="eyebrow">LEARN MORE</p><h2 id="resources-heading">Videos &amp; links</h2></div>
+        <div><h2 id="resources-heading">Videos &amp; links</h2></div>
       </div>
       ${videos.length ? `<div class="video-grid">${videos.map((item) => `
         <div class="video-card">
@@ -585,7 +586,7 @@
     const crumb = document.querySelector("#crumb-name");
     if (!product) {
       crumb.textContent = "Not found";
-      productDetail.innerHTML = '<div class="detail-missing"><h1>We couldn’t find that model.</h1><p>It may have sold out and been removed from the shop.</p><a class="primary-link" href="diecast.html">Browse all diecast cars →</a></div>';
+      productDetail.innerHTML = '<div class="detail-missing"><h1>We couldn’t find that model.</h1><p>It may have sold out and been removed from the shop.</p><a class="primary-link" href="diecast.html">Browse all diecast cars</a></div>';
       renderScaleSection(null);
       renderResources(null);
       return;

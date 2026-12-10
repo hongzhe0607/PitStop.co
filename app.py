@@ -228,6 +228,14 @@ def init_db():
                 PRIMARY KEY (user_id, product_id)
             );
             CREATE INDEX IF NOT EXISTS product_alerts_by_product ON product_alerts (product_id);
+            -- Forgot-password links. Only a hash of each link's secret is kept.
+            CREATE TABLE IF NOT EXISTS password_resets (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0
+            );
             CREATE INDEX IF NOT EXISTS orders_by_user ON orders (user_id, created_at);
             CREATE INDEX IF NOT EXISTS order_items_by_order ON order_items (order_id);
             """
@@ -532,14 +540,23 @@ def deliver_email(message):
 MAILER = deliver_email
 
 
+def email_ready():
+    return bool(SHOP_EMAIL and mail_password())
+
+
 def send_shop_email(subject, body, reply_to=""):
     """Email the shop in the background. Does nothing until a mail password is set."""
-    if not SHOP_EMAIL or not mail_password():
+    return send_email(SHOP_EMAIL, subject, body, reply_to)
+
+
+def send_email(to, subject, body, reply_to=""):
+    """Send an email from the shop's address in the background."""
+    if not email_ready():
         return False
     message = EmailMessage()
     message["Subject"] = subject
-    message["From"] = f"PitStop.co website <{SHOP_EMAIL}>"
-    message["To"] = SHOP_EMAIL
+    message["From"] = f"PitStop.co <{SHOP_EMAIL}>"
+    message["To"] = to
     if reply_to:
         message["Reply-To"] = reply_to
     message.set_content(body)
@@ -548,7 +565,7 @@ def send_shop_email(subject, body, reply_to=""):
         try:
             MAILER(message)
         except Exception as error:  # noqa: BLE001 - a failed email must never break an order
-            app.logger.warning("Could not email the shop about %r: %s", subject, error)
+            app.logger.warning("Could not send the email %r: %s", subject, error)
 
     if app.testing:
         send()
@@ -664,7 +681,10 @@ def social_links(page_html):
 
 @app.get("/<page>.html")
 def html_page(page):
-    allowed = {"index", "diecast", "product", "about", "contact", "login", "register", "profile", "admin"}
+    allowed = {
+        "index", "diecast", "product", "about", "contact", "login", "register", "profile", "admin",
+        "forgot-password", "reset-password",
+    }
     if page not in allowed:
         abort(404)
     page_html = (ROOT / f"{page}.html").read_text(encoding="utf-8")
@@ -778,6 +798,96 @@ def login():
     session["user_id"] = user["id"]
     session["csrf_token"] = secrets.token_urlsafe(32)
     return jsonify(user=user_payload(user))
+
+
+RESET_LINK_MINUTES = 60
+RESETS_PER_ACCOUNT = 3  # per 15 minutes, so nobody can flood someone's inbox
+
+
+def reset_token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def valid_reset(db, token):
+    """The reset request for this link, if it exists, is unused and hasn't expired."""
+    if not isinstance(token, str) or not 20 <= len(token) <= 100:
+        return None
+    row = db.execute(
+        "SELECT user_id, expires_at, used FROM password_resets WHERE token_hash = ?",
+        (reset_token_hash(token),),
+    ).fetchone()
+    if row is None or row["used"] or row["expires_at"] < datetime.now(timezone.utc).isoformat():
+        return None
+    return row
+
+
+@app.post("/api/password/forgot")
+def api_forgot_password():
+    data = request.get_json(silent=True) or {}
+    email = data.get("email", "")
+    if not isinstance(email, str) or len(email) > 254 or not EMAIL_PATTERN.fullmatch(email.strip()):
+        return jsonify(error="Enter a valid email address."), 400
+    if not email_ready():
+        return jsonify(error=(
+            "Password reset emails aren't switched on yet. Message the shop on WhatsApp "
+            "or through the Contact page, and we'll reset it for you."
+        )), 503
+    db = get_db()
+    user = db.execute(
+        "SELECT id, name, email FROM users WHERE email = ? COLLATE NOCASE", (email.strip(),)
+    ).fetchone()
+    if user is not None:
+        now = datetime.now(timezone.utc)
+        recent = db.execute(
+            "SELECT COUNT(*) FROM password_resets WHERE user_id = ? AND created_at >= ?",
+            (user["id"], (now - timedelta(minutes=15)).isoformat()),
+        ).fetchone()[0]
+        if recent < RESETS_PER_ACCOUNT:
+            token = secrets.token_urlsafe(32)
+            db.execute(
+                "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                (reset_token_hash(token), user["id"], now.isoformat(),
+                 (now + timedelta(minutes=RESET_LINK_MINUTES)).isoformat()),
+            )
+            db.commit()
+            link = f"{request.url_root}reset-password.html?token={token}"
+            send_email(user["email"], "Reset your PitStop.co password", "\n".join([
+                f"Hi {user['name']},",
+                "",
+                "Someone (hopefully you) asked to reset the password for your PitStop.co account.",
+                "Open this link to choose a new password. It works for 1 hour:",
+                "",
+                link,
+                "",
+                "If you didn't ask for this, ignore this email. Your password stays the same.",
+                "",
+                "PitStop.co",
+            ]))
+    # Same answer whether or not the email has an account, so this can't be used to look people up.
+    return jsonify(ok=True)
+
+
+@app.get("/api/password/reset")
+def api_check_reset_link():
+    return jsonify(valid=valid_reset(get_db(), request.args.get("token", "")) is not None)
+
+
+@app.post("/api/password/reset")
+def api_reset_password():
+    data = request.get_json(silent=True) or {}
+    password = data.get("password", "")
+    if not isinstance(password, str) or len(password) < 10 or len(password) > 128:
+        return jsonify(error="Use a password between 10 and 128 characters."), 400
+    db = get_db()
+    row = valid_reset(db, data.get("token", ""))
+    if row is None:
+        return jsonify(error="This reset link has expired or was already used. Ask for a new one."), 400
+    db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(password), row["user_id"]))
+    # Every link for this account stops working once one is used.
+    db.execute("UPDATE password_resets SET used = 1 WHERE user_id = ?", (row["user_id"],))
+    db.commit()
+    session.clear()
+    return jsonify(ok=True)
 
 
 @app.post("/api/logout")

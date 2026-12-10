@@ -258,6 +258,61 @@ class StorefrontTests(unittest.TestCase):
         self.assertEqual((latest["latestName"], latest["pending"]), ("Collector", 1))
         self.assertGreater(latest["latestId"], 0)
 
+    def test_forgot_password_by_email(self):
+        self.register_customer()
+        self.request_with_csrf("POST", "/api/logout", json={})
+        self.refresh_csrf()
+        forgot = lambda email: self.request_with_csrf("POST", "/api/password/forgot", json={"email": email})
+        original = storefront.SHOP_EMAIL
+        storefront.SHOP_EMAIL = "shop@example.com"
+        try:
+            # Email not set up yet: say so plainly instead of pretending an email went out.
+            self.assertEqual(forgot("collector@example.com").status_code, 503)
+            storefront.MAIL_PASSWORD_FILE.write_text("abcdefghijklmnop", encoding="utf-8")
+
+            # Unknown address: same answer, but nothing is sent.
+            self.assertEqual(forgot("nobody@example.com").get_json(), {"ok": True})
+            self.assertEqual(self.sent_emails, [])
+
+            self.assertEqual(forgot("Collector@Example.com").get_json(), {"ok": True})
+            [email] = self.sent_emails
+            self.assertEqual(email["To"], "collector@example.com")
+            link = next(line for line in email.get_content().splitlines() if "reset-password.html?token=" in line)
+            token = link.split("token=", 1)[1].strip()
+            self.assertTrue(self.client.get(f"/api/password/reset?token={token}").get_json()["valid"])
+
+            reset = lambda body: self.request_with_csrf("POST", "/api/password/reset", json=body)
+            self.assertEqual(reset({"token": token, "password": "short"}).status_code, 400)
+            self.assertEqual(reset({"token": token, "password": "brand new pass 9"}).status_code, 200)
+            # The link works once only.
+            self.assertEqual(reset({"token": token, "password": "another pass 99"}).status_code, 400)
+            self.assertFalse(self.client.get(f"/api/password/reset?token={token}").get_json()["valid"])
+
+            self.refresh_csrf()
+            old = self.request_with_csrf("POST", "/api/login", json={"email": "collector@example.com", "password": "correct horse 7"})
+            self.assertEqual(old.status_code, 401)
+            new = self.request_with_csrf("POST", "/api/login", json={"email": "collector@example.com", "password": "brand new pass 9"})
+            self.assertEqual(new.status_code, 200)
+
+            # Nobody can flood an inbox: at most 3 links per 15 minutes.
+            self.refresh_csrf()
+            for _ in range(5):
+                forgot("collector@example.com")
+            self.assertEqual(len(self.sent_emails), 1 + 2)
+        finally:
+            storefront.SHOP_EMAIL = original
+
+    def test_reset_link_expires(self):
+        self.register_customer()
+        with closing(storefront.connect_db()) as db, db:
+            db.execute(
+                "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (?, 1, ?, ?)",
+                (storefront.reset_token_hash("x" * 43), "2026-01-01T00:00:00+00:00", "2026-01-01T01:00:00+00:00"),
+            )
+        response = self.request_with_csrf("POST", "/api/password/reset", json={"token": "x" * 43, "password": "brand new pass 9"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("expired", response.get_json()["error"])
+
     def test_admin_check_notices_cancellations_and_stock_changes(self):
         order_id = self.place_order().get_json()["order"]["id"]
 

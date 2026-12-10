@@ -531,10 +531,10 @@ button.dashboard-row:hover { background: var(--field); }
 
 /* Storefront: cards, badges, saved models */
 .product-card { position: relative; display: flex; flex-direction: column; padding: 10px 10px 14px; border: 1px solid var(--line); border-radius: 20px; background: #fff; transition: transform .25s ease, box-shadow .25s ease, border-color .25s ease; }
-.product-card:hover { border-color: var(--sand); box-shadow: 0 14px 34px rgba(89, 9, 7, .12); transform: translateY(-4px); }
+.product-card:hover { border-color: var(--sand); box-shadow: 0 10px 26px rgba(89, 9, 7, .09); }
 .product-card .product-details, .product-card .product-description, .product-card .stock-status { padding-right: 4px; padding-left: 4px; }
 .product-image { transition: transform .45s ease; }
-.product-card:hover .product-image { transform: scale(1.05); }
+.product-card:hover .product-image { transform: scale(1.03); }
 .product-link { color: inherit; text-decoration: none; }
 .product-link::after { position: absolute; inset: 0; z-index: 1; border-radius: 20px; content: ""; }
 .product-link:hover { color: var(--maroon); }
@@ -608,7 +608,7 @@ button.dashboard-row:hover { background: var(--field); }
 .shop-by .eyebrow, .featured-section .eyebrow { margin-bottom: 7px; }
 .category-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
 .category-tile { position: relative; min-height: 178px; display: flex; flex-direction: column; justify-content: flex-start; padding: 22px; overflow: hidden; border-radius: 22px; color: var(--ink); text-decoration: none; transition: transform .25s ease, box-shadow .25s ease; }
-.category-tile:hover { box-shadow: 0 16px 34px rgba(89, 9, 7, .16); transform: translateY(-4px); }
+.category-tile:hover { box-shadow: 0 12px 28px rgba(89, 9, 7, .14); }
 .category-tile svg { position: absolute; right: -14px; bottom: -6px; width: 190px; overflow: visible; transition: transform .45s cubic-bezier(.2, .8, .2, 1); }
 .category-tile:hover svg { transform: translateX(14px); }
 .category-name { position: relative; font-size: 24px; font-weight: 800; letter-spacing: -.6px; }
@@ -1236,3 +1236,34 @@ body.cart-open .toast.is-visible { transform: translateY(0); }
 
 /* The welcome animation plays once per visit, not on every return to the home page. */
 .intro-seen .intro-screen { display: none; }
+
+/* ---- Polish (Dec 2026): press feedback, touch-safe hovers, photo category tiles ---- */
+:root { --ease-out: cubic-bezier(.23, 1, .32, 1); }
+
+/* Buttons dip slightly while pressed, so every tap feels answered. */
+.primary-link, .secondary-button, .detail-contact, .qty-picker button, .quantity-control button, .remove-item {
+  transition: transform 160ms var(--ease-out), background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+.admin-body .primary-link, .admin-body .secondary-button { transition: transform 160ms var(--ease-out), background-color .15s, border-color .15s, color .15s; }
+.primary-link:active:not(:disabled), .secondary-button:active:not(:disabled), .hero-primary:active, .hero-secondary:active,
+.detail-contact:active, .quick-add:active:not(:disabled), .wish-button:active, .qty-picker button:active:not(:disabled),
+.quantity-control button:active, .remove-item:active, .checkout-start:active, .category-tile:active, .brand-listing li a:active,
+.featured-actions .primary-link:active:not(:disabled) {
+  transform: scale(.97);
+}
+
+/* Phones have no mouse: a tap shouldn't leave cards stuck in their hover pose. */
+@media (hover: none) {
+  .product-card:hover:not(:active) .product-image, .category-tile:hover:not(:active) svg, .quick-add:not(:disabled):hover:not(:active),
+  .wish-button:hover:not(:active), .hero-primary:hover:not(:active), .hero-secondary:hover:not(:active),
+  .brand-listing li a:hover:not(:active), .link-card:hover:not(:active), .profile-stats a:hover:not(:active) { transform: none; }
+}
+
+
+/* Forgot / reset password */
+.forgot-link { margin-left: 14px; color: var(--muted); font-size: 12px; text-underline-offset: 3px; }
+.forgot-link:hover { color: var(--accent); }
+.account-done { max-width: 460px; padding: 20px 22px; border: 1px solid var(--line); border-radius: 14px; background: #fff; }
+.account-done h2 { margin: 0 0 8px; font-size: 18px; }
+.account-done p { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.account-done p:last-child { margin-bottom: 0; }
